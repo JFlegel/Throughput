@@ -3,8 +3,11 @@
 #include <vector>
 #include <random>
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>        // half, __float2half, __half2float
 #include "cpu_reference.hpp"
 #include "GEMM.hpp"
+
+// ---------- helpers ----------
 
 // Fills a matrix with random values in [-1, 1] (fixed seed -> reproducible)
 void fill_random(std::vector<float>& X, unsigned seed)
@@ -22,54 +25,118 @@ float max_error(const std::vector<float>& X, const std::vector<float>& Y)
     return err;
 }
 
-int main()
+// Smallest multiple of m that is >= x  (e.g. round_up(100, 16) = 112)
+int round_up(int x, int m) { return (x + m - 1) / m * m; }
+
+// Copies a rows x cols float matrix into a zero-padded prows x pcols half matrix
+std::vector<half> to_half_padded(const std::vector<float>& X, int rows, int cols, int prows, int pcols)
 {
-    const int M = 256, N = 256, K = 256;
+    std::vector<half> P((size_t)prows * pcols, __float2half(0.0f));
+    for (int r = 0; r < rows; ++r)
+        for (int c = 0; c < cols; ++c)
+            P[(size_t)r * pcols + c] = __float2half(X[(size_t)r * cols + c]);
+    return P;
+}
 
-    // ---- host data ----
-    std::vector<float> A(M * K), B(K * N), C(M * N), C_ref(M * N);
-    fill_random(A, 1);
-    fill_random(B, 2);
+// Rounds every value to fp16 and back, so the CPU sees the same inputs as the tensor cores
+std::vector<float> round_to_half(const std::vector<float>& X)
+{
+    std::vector<float> R(X.size());
+    for (size_t i = 0; i < X.size(); ++i) R[i] = __half2float(__float2half(X[i]));
+    return R;
+}
 
-    size_t bytes_A = (size_t)M * K * sizeof(float);
-    size_t bytes_B = (size_t)K * N * sizeof(float);
-    size_t bytes_C = (size_t)M * N * sizeof(float);
-
-    // ---- device memory + copy inputs ----
-    float *d_A, *d_B, *d_C;
-    cudaMalloc(&d_A, bytes_A);
-    cudaMalloc(&d_B, bytes_B);
-    cudaMalloc(&d_C, bytes_C);
-    cudaMemcpy(d_A, A.data(), bytes_A, cudaMemcpyHostToDevice);
-    cudaMemcpy(d_B, B.data(), bytes_B, cudaMemcpyHostToDevice);
-
-    // ---- launch configuration: one thread per element of C ----
-    dim3 block(16, 16);
-    dim3 grid((N + 15) / 16, (M + 15) / 16);   // x -> columns (N), y -> rows (M)
-
-    // ---- timed kernel run ----
+// Runs `launch` (a kernel launch) between two CUDA events and returns the GPU time in ms
+template <typename Launch>
+float time_ms(Launch launch)
+{
     cudaEvent_t start, stop;
     cudaEventCreate(&start);
     cudaEventCreate(&stop);
-
     cudaEventRecord(start);
-    gemm_naive<<<grid, block>>>(d_A, d_B, d_C, M, N, K);
+    launch();
     cudaEventRecord(stop);
     cudaEventSynchronize(stop);
-
     float ms = 0.0f;
     cudaEventElapsedTime(&ms, start, stop);
-    double gflops = 2.0 * M * N * K / (ms / 1000.0) / 1e9;
-    printf("naive: %.3f ms, %.1f GFLOP/s\n", ms, gflops);
+    cudaEventDestroy(start);
+    cudaEventDestroy(stop);
+    return ms;
+}
 
-    // ---- copy result back + free ----
-    cudaMemcpy(C.data(), d_C, bytes_C, cudaMemcpyDeviceToHost);
-    cudaFree(d_A);
-    cudaFree(d_B);
-    cudaFree(d_C);
+double gflops(int M, int N, int K, float ms) { return 2.0 * M * N * K / (ms / 1000.0) / 1e9; }
 
-    // ---- correctness check ----
+// ---------- main ----------
+
+int main()
+{
+    const int M = 200, N = 136, K = 100;   // deliberately NOT multiples of 16 -> tests padding
+
+    std::vector<float> A((size_t)M * K), B((size_t)K * N);
+    fill_random(A, 1);
+    fill_random(B, 2);
+
+    // CPU reference (fp32 inputs)
+    std::vector<float> C_ref((size_t)M * N);
     cpu_gemm(A.data(), B.data(), C_ref.data(), M, N, K);
-    printf("max error vs CPU: %g\n", max_error(C, C_ref));
+
+    // ===== 1) naive kernel (fp32, CUDA cores) =====
+    {
+        float *d_A, *d_B, *d_C;
+        cudaMalloc(&d_A, A.size() * sizeof(float));
+        cudaMalloc(&d_B, B.size() * sizeof(float));
+        cudaMalloc(&d_C, C_ref.size() * sizeof(float));
+        cudaMemcpy(d_A, A.data(), A.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_B, B.data(), B.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+        dim3 block(16, 16);
+        dim3 grid((N + 15) / 16, (M + 15) / 16);
+        float ms = time_ms([&] { gemm_naive<<<grid, block>>>(d_A, d_B, d_C, M, N, K); });
+
+        std::vector<float> C((size_t)M * N);
+        cudaMemcpy(C.data(), d_C, C.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaFree(d_A); cudaFree(d_B); cudaFree(d_C);
+
+        printf("naive        : %8.3f ms %8.1f GFLOP/s  max error %g\n",
+               ms, gflops(M, N, K, ms), max_error(C, C_ref));
+    }
+
+    // ===== 2) WMMA kernel (fp16 in, fp32 accumulate, tensor cores) =====
+    {
+        // pad every dimension up to a multiple of 16
+        const int Mp = round_up(M, 16), Np = round_up(N, 16), Kp = round_up(K, 16);
+        std::vector<half> A_h = to_half_padded(A, M, K, Mp, Kp);
+        std::vector<half> B_h = to_half_padded(B, K, N, Kp, Np);
+
+        half *d_A, *d_B;
+        float* d_C;
+        cudaMalloc(&d_A, A_h.size() * sizeof(half));
+        cudaMalloc(&d_B, B_h.size() * sizeof(half));
+        cudaMalloc(&d_C, (size_t)Mp * Np * sizeof(float));
+        cudaMemcpy(d_A, A_h.data(), A_h.size() * sizeof(half), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_B, B_h.data(), B_h.size() * sizeof(half), cudaMemcpyHostToDevice);
+
+        // one warp per 16x16 tile of C; a block holds WARPS_PER_BLOCK warps stacked vertically
+        dim3 block(32, WARPS_PER_BLOCK);
+        dim3 grid(Np / 16, (Mp / 16 + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK);
+        float ms = time_ms([&] { gemm_wmma_f32acc<<<grid, block>>>(d_A, d_B, d_C, Mp, Np, Kp); });
+
+        std::vector<float> C_pad((size_t)Mp * Np);
+        cudaMemcpy(C_pad.data(), d_C, C_pad.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaFree(d_A); cudaFree(d_B); cudaFree(d_C);
+
+        // cut the real M x N result out of the padded Mp x Np one
+        std::vector<float> C((size_t)M * N);
+        for (int r = 0; r < M; ++r)
+            for (int c = 0; c < N; ++c)
+                C[(size_t)r * N + c] = C_pad[(size_t)r * Np + c];
+
+        // fair reference: CPU with the same fp16-rounded inputs
+        std::vector<float> A_r = round_to_half(A), B_r = round_to_half(B), C_ref_h((size_t)M * N);
+        cpu_gemm(A_r.data(), B_r.data(), C_ref_h.data(), M, N, K);
+
+        printf("wmma f32 acc : %8.3f ms %8.1f GFLOP/s  max error %g (vs fp32 ref: %g)\n",
+               ms, gflops(M, N, K, ms), max_error(C, C_ref_h), max_error(C, C_ref));
+    }
     return 0;
 }
