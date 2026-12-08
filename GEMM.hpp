@@ -54,3 +54,30 @@ __global__ void gemm_wmma_f32acc(const half* A, const half* B, float* C, int M, 
     float* c_tile = C + (tileRow * WMMA_M) * N + tileCol * WMMA_N;
     wmma::store_matrix_sync(c_tile, c_frag, N, wmma::mem_row_major);
 }
+
+// Tensor-core GEMM: fp16 inputs, fp16 accumulator, fp16 output.
+// Same structure as gemm_wmma_f32acc; only the accumulator type changes.
+__global__ void gemm_wmma_f16acc(const half* A, const half* B, half* C, int M, int N, int K)   // <-- half* C
+{
+    int tileRow = blockIdx.y * WARPS_PER_BLOCK + threadIdx.y;
+    int tileCol = blockIdx.x;
+    if (tileRow * WMMA_M >= M) return;
+
+    wmma::fragment<wmma::matrix_a, WMMA_M, WMMA_N, WMMA_K, half, wmma::row_major> a_frag;
+    wmma::fragment<wmma::matrix_b, WMMA_M, WMMA_N, WMMA_K, half, wmma::row_major> b_frag;
+    wmma::fragment<wmma::accumulator, WMMA_M, WMMA_N, WMMA_K, half> c_frag;           // <-- half accumulator
+
+    wmma::fill_fragment(c_frag, __float2half(0.0f));                                     // <-- zero as half
+
+    for (int k = 0; k < K; k += WMMA_K)
+    {
+        const half* a_tile = A + (tileRow * WMMA_M) * K + k;
+        const half* b_tile = B + k * N + tileCol * WMMA_N;
+        wmma::load_matrix_sync(a_frag, a_tile, K);
+        wmma::load_matrix_sync(b_frag, b_tile, N);
+        wmma::mma_sync(c_frag, a_frag, b_frag, c_frag);
+    }
+
+    half* c_tile = C + (tileRow * WMMA_M) * N + tileCol * WMMA_N;
+    wmma::store_matrix_sync(c_tile, c_frag, N, wmma::mem_row_major);
+}

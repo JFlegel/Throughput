@@ -138,5 +138,39 @@ int main()
         printf("wmma f32 acc : %8.3f ms %8.1f GFLOP/s  max error %g (vs fp32 ref: %g)\n",
                ms, gflops(M, N, K, ms), max_error(C, C_ref_h), max_error(C, C_ref));
     }
+
+        // ===== 3) WMMA kernel (fp16 in, fp16 accumulate) =====
+    {
+        const int Mp = round_up(M, 16), Np = round_up(N, 16), Kp = round_up(K, 16);
+        std::vector<half> A_h = to_half_padded(A, M, K, Mp, Kp);
+        std::vector<half> B_h = to_half_padded(B, K, N, Kp, Np);
+
+        half *d_A, *d_B, *d_C;                                      // C is half now
+        cudaMalloc(&d_A, A_h.size() * sizeof(half));
+        cudaMalloc(&d_B, B_h.size() * sizeof(half));
+        cudaMalloc(&d_C, (size_t)Mp * Np * sizeof(half));
+        cudaMemcpy(d_A, A_h.data(), A_h.size() * sizeof(half), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_B, B_h.data(), B_h.size() * sizeof(half), cudaMemcpyHostToDevice);
+
+        dim3 block(32, WARPS_PER_BLOCK);
+        dim3 grid(Np / 16, (Mp / 16 + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK);
+        float ms = time_ms([&] { gemm_wmma_f16acc<<<grid, block>>>(d_A, d_B, d_C, Mp, Np, Kp); });
+
+        std::vector<half> C_pad((size_t)Mp * Np);
+        cudaMemcpy(C_pad.data(), d_C, C_pad.size() * sizeof(half), cudaMemcpyDeviceToHost);
+        cudaFree(d_A); cudaFree(d_B); cudaFree(d_C);
+
+        // crop to M x N and convert half -> float for the comparison
+        std::vector<float> C((size_t)M * N);
+        for (int r = 0; r < M; ++r)
+            for (int c = 0; c < N; ++c)
+                C[(size_t)r * N + c] = __half2float(C_pad[(size_t)r * Np + c]);
+
+        std::vector<float> A_r = round_to_half(A), B_r = round_to_half(B), C_ref_h((size_t)M * N);
+        cpu_gemm(A_r.data(), B_r.data(), C_ref_h.data(), M, N, K);
+
+        printf("wmma f16 acc : %8.3f ms %8.1f GFLOP/s  max error %g (vs fp32 ref: %g)\n",
+               ms, gflops(M, N, K, ms), max_error(C, C_ref_h), max_error(C, C_ref));
+    }
     return 0;
 }
