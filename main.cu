@@ -66,6 +66,86 @@ float time_ms(Launch launch)
 
 double gflops(int M, int N, int K, float ms) { return 2.0 * M * N * K / (ms / 1000.0) / 1e9; }
 
+// float or half -> float, so spot_check works for both result types
+float to_float(float x) { return x; }
+float to_float(half x)  { return __half2float(x); }
+
+// Compares `samples` random entries of C (M x N, row-major) with a CPU dot product
+template <typename T>
+float spot_check(const std::vector<T>& C, const std::vector<float>& A, const std::vector<float>& B,
+                 int M, int N, int K, int samples = 64)
+{
+    std::mt19937 rng(7);
+    float err = 0.0f;
+    for (int s = 0; s < samples; ++s)
+    {
+        int i = rng() % M, j = rng() % N;
+        float ref = 0.0f;
+        for (int k = 0; k < K; ++k) ref += A[(size_t)i * K + k] * B[(size_t)k * N + j];
+        err = std::fmax(err, std::fabs(to_float(C[(size_t)i * N + j]) - ref));
+    }
+    return err;
+}
+
+// Times all three kernels on an S x S x S problem: warm-up, then the average of `reps` runs
+void benchmark(int S, int reps = 5)
+{
+    const int M = S, N = S, K = S;   // S is a multiple of 16 here, so no padding needed
+
+    std::vector<float> A((size_t)M * K), B((size_t)K * N);
+    fill_random(A, 3);
+    fill_random(B, 4);
+    std::vector<float> A_r = round_to_half(A), B_r = round_to_half(B);   // for checking the WMMA results
+    std::vector<half> A_h = to_half_padded(A, M, K, M, K);
+    std::vector<half> B_h = to_half_padded(B, K, N, K, N);
+    size_t nC = (size_t)M * N;
+
+    // device buffers: fp32 inputs for naive, fp16 inputs for WMMA, one output per kernel
+    float *d_Af, *d_Bf, *d_Cn, *d_Cw32;
+    half  *d_Ah, *d_Bh, *d_Cw16;
+    cudaMalloc(&d_Af, A.size() * sizeof(float));
+    cudaMalloc(&d_Bf, B.size() * sizeof(float));
+    cudaMalloc(&d_Ah, A_h.size() * sizeof(half));
+    cudaMalloc(&d_Bh, B_h.size() * sizeof(half));
+    cudaMalloc(&d_Cn,   nC * sizeof(float));
+    cudaMalloc(&d_Cw32, nC * sizeof(float));
+    cudaMalloc(&d_Cw16, nC * sizeof(half));
+    cudaMemcpy(d_Af, A.data(),   A.size()   * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_Bf, B.data(),   B.size()   * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_Ah, A_h.data(), A_h.size() * sizeof(half),  cudaMemcpyHostToDevice);
+    cudaMemcpy(d_Bh, B_h.data(), B_h.size() * sizeof(half),  cudaMemcpyHostToDevice);
+
+    dim3 nblock(16, 16), ngrid((N + 15) / 16, (M + 15) / 16);
+    dim3 wblock(32, WARPS_PER_BLOCK), wgrid(N / 16, (M / 16 + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK);
+
+    // warm-up once, then average over `reps` back-to-back runs
+    auto measure = [&](auto launch) {
+        launch();
+        cudaDeviceSynchronize();
+        return time_ms([&] { for (int r = 0; r < reps; ++r) launch(); }) / reps;
+    };
+
+    float t_naive = measure([&] { gemm_naive<<<ngrid, nblock>>>(d_Af, d_Bf, d_Cn, M, N, K); });
+    float t_w32   = measure([&] { gemm_wmma_f32acc<<<wgrid, wblock>>>(d_Ah, d_Bh, d_Cw32, M, N, K); });
+    float t_w16   = measure([&] { gemm_wmma_f16acc<<<wgrid, wblock>>>(d_Ah, d_Bh, d_Cw16, M, N, K); });
+
+    std::vector<float> C_n(nC), C_w32(nC);
+    std::vector<half>  C_w16(nC);
+    cudaMemcpy(C_n.data(),   d_Cn,   nC * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaMemcpy(C_w32.data(), d_Cw32, nC * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaMemcpy(C_w16.data(), d_Cw16, nC * sizeof(half),  cudaMemcpyDeviceToHost);
+    cudaFree(d_Af); cudaFree(d_Bf); cudaFree(d_Ah); cudaFree(d_Bh);
+    cudaFree(d_Cn); cudaFree(d_Cw32); cudaFree(d_Cw16);
+
+    printf("=== %d x %d x %d ===\n", M, N, K);
+    printf("  naive        %9.3f ms %9.1f GFLOP/s  speedup 1.0x   spot error %g\n",
+           t_naive, gflops(M, N, K, t_naive), spot_check(C_n, A, B, M, N, K));
+    printf("  wmma f32 acc %9.3f ms %9.1f GFLOP/s  speedup %.1fx  spot error %g\n",
+           t_w32, gflops(M, N, K, t_w32), t_naive / t_w32, spot_check(C_w32, A_r, B_r, M, N, K));
+    printf("  wmma f16 acc %9.3f ms %9.1f GFLOP/s  speedup %.1fx  spot error %g\n",
+           t_w16, gflops(M, N, K, t_w16), t_naive / t_w16, spot_check(C_w16, A_r, B_r, M, N, K));
+}
+
 // ---------- main ----------
 
 int main()
@@ -172,5 +252,9 @@ int main()
         printf("wmma f16 acc : %8.3f ms %8.1f GFLOP/s  max error %g (vs fp32 ref: %g)\n",
                ms, gflops(M, N, K, ms), max_error(C, C_ref_h), max_error(C, C_ref));
     }
+
+    printf("\n--- benchmark: average of 5 runs after warm-up, 64 entries spot-checked ---\n");
+    for (int S : {1024, 2048, 4096}) benchmark(S);
+
     return 0;
 }
