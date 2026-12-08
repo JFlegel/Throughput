@@ -69,6 +69,27 @@ double gflops(int M, int N, int K, float ms) { return 2.0 * M * N * K / (ms / 10
 // float or half -> float, so spot_check works for both result types
 float to_float(float x) { return x; }
 float to_float(half x)  { return __half2float(x); }
+float to_float(int x) { return (float)x; }   // third overload, for int8 results
+
+// Random int8 values in [-8, 8]: small enough that every sum stays exact in float,
+// so the float CPU reference (cpu_gemm, spot_check) can check the result exactly
+void fill_random_int8(std::vector<signed char>& X, unsigned seed)
+{
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<int> dist(-8, 8);
+    for (signed char& x : X) x = (signed char)dist(rng);
+}
+
+// Copies a rows x cols matrix into a zero-padded prows x pcols matrix (same type)
+template <typename T>
+std::vector<T> pad_matrix(const std::vector<T>& X, int rows, int cols, int prows, int pcols)
+{
+    std::vector<T> P((size_t)prows * pcols, T(0));
+    for (int r = 0; r < rows; ++r)
+        for (int c = 0; c < cols; ++c)
+            P[(size_t)r * pcols + c] = X[(size_t)r * cols + c];
+    return P;
+}
 
 // Compares `samples` random entries of C (M x N, row-major) with a CPU dot product
 template <typename T>
@@ -144,6 +165,31 @@ void benchmark(int S, int reps = 5)
            t_w32, gflops(M, N, K, t_w32), t_naive / t_w32, spot_check(C_w32, A_r, B_r, M, N, K));
     printf("  wmma f16 acc %9.3f ms %9.1f GFLOP/s  speedup %.1fx  spot error %g\n",
            t_w16, gflops(M, N, K, t_w16), t_naive / t_w16, spot_check(C_w16, A_r, B_r, M, N, K));
+
+    // ---- int8 tensor cores ----
+    {
+        std::vector<signed char> A8((size_t)M * K), B8((size_t)K * N);
+        fill_random_int8(A8, 8);
+        fill_random_int8(B8, 9);
+
+        signed char *d_A8, *d_B8;
+        int* d_C8;
+        cudaMalloc(&d_A8, A8.size());
+        cudaMalloc(&d_B8, B8.size());
+        cudaMalloc(&d_C8, nC * sizeof(int));
+        cudaMemcpy(d_A8, A8.data(), A8.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_B8, B8.data(), B8.size(), cudaMemcpyHostToDevice);
+
+        float t_i8 = measure([&] { gemm_wmma_int8<<<wgrid, wblock>>>(d_A8, d_B8, d_C8, M, N, K); });
+
+        std::vector<int> C8(nC);
+        cudaMemcpy(C8.data(), d_C8, nC * sizeof(int), cudaMemcpyDeviceToHost);
+        cudaFree(d_A8); cudaFree(d_B8); cudaFree(d_C8);
+
+        std::vector<float> A8f(A8.begin(), A8.end()), B8f(B8.begin(), B8.end());
+        printf("  wmma int8    %9.3f ms %9.1f GOP/s    speedup %.1fx  spot error %g\n",
+               t_i8, gflops(M, N, K, t_i8), t_naive / t_i8, spot_check(C8, A8f, B8f, M, N, K));
+    }
 }
 
 // ---------- main ----------
@@ -251,6 +297,45 @@ int main()
 
         printf("wmma f16 acc : %8.3f ms %8.1f GFLOP/s  max error %g (vs fp32 ref: %g)\n",
                ms, gflops(M, N, K, ms), max_error(C, C_ref_h), max_error(C, C_ref));
+    }
+
+        // ===== 4) WMMA kernel (int8 in, int32 accumulate) =====
+    {
+        std::vector<signed char> A8((size_t)M * K), B8((size_t)K * N);
+        fill_random_int8(A8, 5);
+        fill_random_int8(B8, 6);
+
+        const int Mp = round_up(M, 16), Np = round_up(N, 16), Kp = round_up(K, 16);
+        std::vector<signed char> A8p = pad_matrix(A8, M, K, Mp, Kp);
+        std::vector<signed char> B8p = pad_matrix(B8, K, N, Kp, Np);
+
+        signed char *d_A, *d_B;
+        int* d_C;
+        cudaMalloc(&d_A, A8p.size());                       // sizeof(signed char) == 1
+        cudaMalloc(&d_B, B8p.size());
+        cudaMalloc(&d_C, (size_t)Mp * Np * sizeof(int));
+        cudaMemcpy(d_A, A8p.data(), A8p.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_B, B8p.data(), B8p.size(), cudaMemcpyHostToDevice);
+
+        dim3 block(32, WARPS_PER_BLOCK);
+        dim3 grid(Np / 16, (Mp / 16 + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK);
+        float ms = time_ms([&] { gemm_wmma_int8<<<grid, block>>>(d_A, d_B, d_C, Mp, Np, Kp); });
+
+        std::vector<int> C_pad((size_t)Mp * Np);
+        cudaMemcpy(C_pad.data(), d_C, C_pad.size() * sizeof(int), cudaMemcpyDeviceToHost);
+        cudaFree(d_A); cudaFree(d_B); cudaFree(d_C);
+
+        std::vector<float> C((size_t)M * N);
+        for (int r = 0; r < M; ++r)
+            for (int c = 0; c < N; ++c)
+                C[(size_t)r * N + c] = (float)C_pad[(size_t)r * Np + c];
+
+        // CPU reference on the same integers (as float; exact for values in [-8, 8])
+        std::vector<float> A8f(A8.begin(), A8.end()), B8f(B8.begin(), B8.end()), C_ref8((size_t)M * N);
+        cpu_gemm(A8f.data(), B8f.data(), C_ref8.data(), M, N, K);
+
+        printf("wmma int8    : %8.3f ms %8.1f GOP/s    max error %g (must be exactly 0)\n",
+               ms, gflops(M, N, K, ms), max_error(C, C_ref8));
     }
 
     printf("\n--- benchmark: average of 5 runs after warm-up, 64 entries spot-checked ---\n");
